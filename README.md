@@ -37,6 +37,25 @@ curl -fsS http://localhost:18438/health
 7. 17:05 追加缺失对照记录后，设施主管对完整覆盖的路线执行复勘签署。交接材料包含改造单、每个前后轮次及两组观察率。
 8. 次日审计员核对 `GET /retrofits/{code}/follow-up`，复查处理为 `close_out` 或 `follow_up`，同一改造单只保留一张已签报告。
 
+## 互为对照的串行排队（东楼 E13 / E14）
+
+东楼 `LAN-E13` 与 `LAN-E14` 互为对照：E13 的改造单只以 E14 为空白对照，E14 的改造单只以 E13 为对照。两张单在同一轮工作中同时提交时都允许登记（`POST /buildings/{code}/retrofits` 均返回 201），但对称交叉的两张单构成一个对照配对，不能同时占用对方的对照评估槽位：
+
+- 排队按登记顺序（`opened_at, code`）确定轮转位置：位置最靠前且未签署的单为 `active`，持有对照轮转；另一张为 `waiting`，`reason` 与 `reason_code=waiting_peer_turn` 写明它在等待哪张配对单。E13 施工前巡查已够三组、E14 还差一组时，现场自然先签 E13。
+- 签署口执行轮转闸门：`POST /retrofits/{code}/follow-up` 遇到仍为 `waiting` 的配对单返回 409 并附带排队原因；先签完的一张落 `completed`，同一事务内把下一张推进为 `active` 并写入 `queue_advanced` 事件。
+- 轮到下一张时（查询排队视图、触发重查或签署时）在建筑行锁内重查其对照窗当前状态：若对照窗已被配对单施工（如 E14 的对照 E13 已由 `RETRO-E13` 安装并签署），排队原因变为 `turn_active_control_retrofitted`，并记录 `control_rechecked` / `control_retrofitted` 事件与结构化 `control_recheck`。
+- 已签复勘不可回改：`followup_reports` 新增 `control_pane` 与 `control_snapshot`，签署时把对照窗属性、当时的对照改造重查结果和全部配对日冻结进报告；之后排队推进或对照状态变化都不影响已签报告，`GET /retrofits/{code}/follow-up` 原样返回快照。
+- 登记期的冲突口径保持严格：同一目标窗重复登记、新对照窗已施工、或非对称的窗格交叉占用仍返回 409；只有 E13↔E14 式的对称互换放行进入排队。
+
+回查接口（任意登录角色可读，重查触发需 operator/admin）：
+
+- `GET /retrofits/{code}/queue`（别名 `GET /retrofits/{code}/control-queue`）：返回 `queue_state`、`reason`/`queue_reason`、`position`、`peer_order_code`、`current_control`（含 `retrofit_status` 与对应改造单）、`control_recheck` 和本单事件流。
+- `GET /retrofits/{code}/track`：一次返回订单当前状态、排队原因、当前对照和 `follow_up_result`（处置、效应、签署人、配对日），供两张单对照回查。
+- `GET /retrofits/{code}/queue/events`：返回整个配对的排队/轮转/重查/签署事件时间线。
+- `GET /buildings/{code}/control-queue`：列出该建筑全部互为对照配对及两张单的排队视图。
+- `POST /retrofits/{code}/queue/recheck`：显式触发一次对照重查与队列对账。
+- `GET /retrofits/{code}` 的响应内嵌 `queue`、`queue_state`、`queue_reason`；迁移 `050_mutual_control_queue.sql` 建立 `control_queue_pairs/items/events` 三张表与报告快照列。
+
 ## 模型和复勘口径
 
 训练特征为窗格反射率、绿植距离、计划巡查分钟数及玻璃材质独热编码。Poisson 损失的直方图梯度提升估计预期观察数，约束反射率及巡查量单调递增、距离单调递减。请求时间应在相同材质的历史巡查时长范围内。各类别至少 8 例、总体至少 48 例。样本按记录号排序并记录 SHA-256。观察率为预计次数除以分钟再乘 100，达到每 100 分钟 0.50 起列为优先排查。
@@ -62,11 +81,14 @@ curl -fsS http://localhost:18438/health
 │   │   ├── patrols.py          保存鸟撞巡查及实际观测
 │   │   ├── risk_model.py       计算分窗鸟撞风险建议
 │   │   ├── matched_patrols.py  匹配可对照的改造前后巡查记录
+│   │   ├── control_queue.py    互为对照改造单的串行排队、轮转重查与签字快照
+│   │   ├── queue_routes.py     排队原因、当前对照与复勘结果的回查接口
 │   │   ├── reports.py          汇总改造复勘及原始巡查证据
 │   │   ├── tasks.py            为 worker 注册本项目的异步任务
 │   │   └── seed.py             准备业务演示数据
-│   ├── migrations/             按编号执行的 PostgreSQL 迁移，覆盖窗格、巡查证据、风险筛查和改造复勘
+│   ├── migrations/             按编号执行的 PostgreSQL 迁移，覆盖窗格、巡查证据、风险筛查、改造复勘与对照排队
 │   │   └── 001_core.sql        创建账号、审计事件和任务队列表
+│   │   └── 050_mutual_control_queue.sql  互为对照排队配对/队列项/事件与报告对照快照
 │   └── scripts/                演示环境初始化命令
 │       └── seed_demo.py        初始化演示账号并导入业务样例
 ├── gateway/                    Nginx 网关配置

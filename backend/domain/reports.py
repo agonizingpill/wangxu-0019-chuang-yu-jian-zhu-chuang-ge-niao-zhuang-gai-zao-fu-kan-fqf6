@@ -3,6 +3,11 @@ from psycopg.types.json import Jsonb
 
 from core.errors import DomainError
 from domain.catalog import building
+from domain.control_queue import (
+    ensure_turn_for_signing,
+    recheck_control,
+    sync_building_queue,
+)
 from domain.matched_patrols import load_rounds, pair_rounds
 from domain.retrofits import order
 
@@ -45,6 +50,16 @@ def sign(conn, code, actor):
         raise DomainError(409, "Certification requires a verified installation and an unsigned order")
     if pending["installed_by"] == actor:
         raise DomainError(409, "Installer and certifying inspector must be different")
+    # 互为对照的两张单串行签署：仍在排队（前一张未签完）的单不能占用对照签复勘。
+    sync_building_queue(conn, pending["building_code"], actor=actor)
+    ensure_turn_for_signing(conn, code)
+    # 轮到本单时重查对照窗当前改造状态，并把结果冻结进签字快照。
+    control_recheck = recheck_control(conn, pending["building_code"], pending["control_pane"])
+    control_pane_row = conn.execute(
+        "SELECT facade,glazing,area_m2,reflectance,greenery_distance_m "
+        "FROM facade_panes WHERE building_code=%s AND code=%s",
+        (pending["building_code"], pending["control_pane"]),
+    ).fetchone()
     before, after = load_rounds(conn, pending)
     matched = pair_rounds(before, after)
     metrics, effect = summarize(matched)
@@ -55,8 +70,26 @@ def sign(conn, code, actor):
         for early, late in matched
     ]
     disposition = "close_out" if effect < -1e-9 else "follow_up"
-    return conn.execute(
-        "INSERT INTO followup_reports (order_code,observed_effect,disposition,paired_rounds,metrics,signed_by) "
-        "VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
-        (code, effect, disposition, Jsonb(evidence), Jsonb(metrics), actor),
+    paired_days = [
+        {"before_day": item["before_day"], "after_day": item["after_day"],
+         "before_round": item["before_round"], "after_round": item["after_round"]}
+        for item in evidence
+    ]
+    control_snapshot = {
+        "control_pane": pending["control_pane"],
+        "control_pane_attributes": dict(control_pane_row) if control_pane_row else None,
+        "control_recheck_at_signing": control_recheck,
+        "paired_days": paired_days,
+        "paired_round_count": len(evidence),
+    }
+    report = conn.execute(
+        "INSERT INTO followup_reports "
+        "(order_code,observed_effect,disposition,paired_rounds,metrics,signed_by,"
+        "control_pane,control_snapshot) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+        (code, effect, disposition, Jsonb(evidence), Jsonb(metrics), actor,
+         pending["control_pane"], Jsonb(control_snapshot)),
     ).fetchone()
+    # 本单签署完成：队列轮转，配对的另一张单轮到并完成对照重查落账。
+    sync_building_queue(conn, pending["building_code"], actor=actor)
+    return report
